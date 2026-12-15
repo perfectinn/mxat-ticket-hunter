@@ -1,0 +1,10 @@
+{
+  "name": "mxat-ticket-hunter",
+  "version": "1.0.0",
+  "description": "Мониторинг свободных мест в афише МХТ имени Чехова",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "check": "node --check mxat-ticket-hunter.user.js"
+  }
+}
