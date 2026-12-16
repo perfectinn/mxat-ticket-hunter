@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ловец билетов · МХТ имени Чехова
 // @namespace    perfectinn.mxat
-// @version      1.2.0
+// @version      1.3.0
 // @description  Находит места МХТ и добавляет выбранную группу в корзину «Афиши». Оплата вручную.
 // @homepageURL  https://github.com/perfectinn/mxat-ticket-hunter
 // @downloadURL  https://raw.githubusercontent.com/perfectinn/mxat-ticket-hunter/main/mxat-ticket-hunter.user.js
@@ -85,10 +85,24 @@
     return actual.length;
   }
 
+  async function advanceCheckout(flow, cart, selection) {
+    if (selection.checkout !== true) return false;
+    const total = selection.group.reduce((sum, seat) => sum + seat.price, 0);
+    // Только первый шаг со схемы. Повторный next может отправить анкету.
+    if (!flow?.isSessionPage || flow.isCheckoutPage || !flow.canNext ||
+        flow.cartModule !== cart || cart.pending || cart.hasProducts ||
+        String(cart.state.sessionId) !== selection.id || selection.expires <= Date.now() ||
+        !(total > 0) || Number(cart.state.totalPrice) !== total ||
+        flow.notificationsModule.visible || flow.personalizationService.personalizationModule.visible ||
+        flow.surveyModule.visible || flow.productsModule.visible) return false;
+    await flow.next();
+    return true;
+  }
+
   function storeSelection(offer, id, automatic) {
     const token = crypto.randomUUID();
     GM_setValue('mxat.selection.' + token, {
-      id, group: offer.group, stamp: offer.event.stamp, automatic,
+      id, group: offer.group, stamp: offer.event.stamp, automatic, checkout: field('checkout').checked,
       summary: describe(offer.event, offer.group),
       expires: Date.now() + 90000,
     });
@@ -131,7 +145,21 @@
               !service.cartModule.pending) {
             if (selection.expires < Date.now()) throw new Error('Предложение устарело.');
             const n = await reserve(service, selection);
-            message.textContent = 'В корзине билетов: ' + n + '. Проверьте заказ и завершите оформление.';
+            const confirmed = 'В корзине билетов: ' + n + '. ';
+            message.textContent = confirmed + 'Проверьте заказ и завершите оформление.';
+            if (selection.checkout) {
+              message.textContent = confirmed + 'Перехожу к оформлению…';
+              try {
+                const flow = view.isConnected && view.__vue__?.cartService;
+                const advanced = await advanceCheckout(flow, service.cartModule, selection);
+                message.textContent = confirmed + (advanced
+                  ? 'Проверьте данные и сумму перед оплатой.'
+                  : 'Проверьте сумму и продолжите вручную.');
+                if (advanced) helper.open = false;
+              } catch {
+                message.textContent = confirmed + 'Не удалось подтвердить переход. Проверьте заказ вручную.';
+              }
+            }
             return;
           }
           await new Promise(resolve => setTimeout(resolve, 200));
@@ -386,6 +414,7 @@
         <label><input id="split" type="checkbox">Разрешить места врозь</label>
         <label><input id="auto" type="checkbox">Сразу открывать схему, когда найдены места</label>
         <label><input id="reserve" type="checkbox">Автобронь на выбранный сеанс</label>
+        <label><input id="checkout" type="checkbox">Перейти к оплате после брони</label>
         <label><input id="notify" type="checkbox">Уведомления на рабочем столе</label>
         <details><summary>Быстрое оформление</summary>
           <label><input id="fill" type="checkbox">Подготовить данные зрителей</label>
@@ -744,6 +773,7 @@
     }
     const summary = describe(event, group);
     const token = storeSelection(offer, id, automatic);
+    field('checkout').checked = false;
     setRunning(false);
     if (!button) {
       // The schedule can change between loads. Use the same official session URL
@@ -880,6 +910,9 @@
     scan(revision);
   }
 
+  field('checkout').onchange = () => {
+    hint(field('checkout').checked ? 'Один переход по кнопке «Далее». Оплату подтверждаете вы.' : '');
+  };
   field('reserve').onchange = () => {
     if (!field('reserve').checked) return;
     if (!date.value || !(Number(price.value) > 0)) {

@@ -62,3 +62,50 @@ test('partial response is never reported as success', async () => {
   service.cartModule.addTickets = async tickets => { service.cartModule.state.tickets = tickets.slice(0, 1); };
   await assert.rejects(reserve(service, selection), /не подтверждён/);
 });
+
+async function simulateBooking(change = () => {}) {
+  const {service, selection} = fixture();
+  Object.assign(selection, {automatic: true, checkout: true, expires: Date.now() + 90000});
+  const cart = service.cartModule;
+  // The initial cart must be empty. Only the server response supplies a total.
+  const response = {totalPrice: 5000};
+  cart.addTickets = async tickets => Object.assign(cart.state, {tickets}, response);
+  let advances = 0;
+  const flow = {
+    cartModule: cart, isSessionPage: true, isCheckoutPage: false, canNext: true,
+    notificationsModule: {}, personalizationService: {personalizationModule: {}},
+    surveyModule: {}, productsModule: {},
+    async next() { advances++; this.isCheckoutPage = true; },
+  };
+  change({flow, selection, response});
+  const view = {isConnected: true, __vue__: {sessionService: service, cartService: flow}};
+  const document = {querySelector: () => view, createElement: () => ({setAttribute() {}, style: {}})};
+  const helper = {append(button, message) { this.message = message; }};
+  const mount = new Function('document', 'window', 'unsafeWindow', 'GM_getValue', 'GM_deleteValue',
+    src.slice(start, src.indexOf('  // При прямом открытии', end)) + '\nreturn mountBooking;'
+  )(document, {}, {document}, () => selection, () => {});
+  mount(helper, 'a'.repeat(36), selection.id);
+  await new Promise(resolve => setImmediate(resolve));
+  return {advances, message: helper.message.textContent, open: helper.open};
+}
+
+test('confirmed group advances once and collapses the helper', async () => {
+  const result = await simulateBooking();
+  assert.equal(result.advances, 1);
+  assert.equal(result.open, false);
+});
+for (const [label, change] of Object.entries({
+  'opt-out': ({selection}) => { delete selection.checkout; },
+  'extra fee': ({response}) => { response.totalPrice++; },
+  'payment already open': ({flow}) => { flow.isCheckoutPage = true; },
+  'disabled button': ({flow}) => { flow.canNext = false; },
+  'visible terms': ({flow}) => { flow.notificationsModule.visible = true; },
+  'viewer form': ({flow}) => { flow.personalizationService.personalizationModule.visible = true; },
+  'partial cart': ({response}) => { response.tickets = []; },
+})) {
+  test(label + ' prevents checkout', async () => {
+    const result = await simulateBooking(change);
+    assert.equal(result.advances, 0);
+    assert.equal(result.open, true);
+  });
+}
