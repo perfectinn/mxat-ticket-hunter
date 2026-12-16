@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Ловец билетов · МХТ имени Чехова
 // @namespace    perfectinn.mxat
-// @version      1.0.0
-// @description  Отслеживает свободные места в афише МХТ по спектаклю, дате, количеству и цене.
+// @version      1.1.0
+// @description  Находит места в афише МХТ и сразу открывает схему. Выбор мест и покупка вручную.
 // @author       perfectinn
 // @match        https://mxat.ru/afisha/*
 // @match        https://www.mxat.ru/afisha/*
@@ -240,10 +240,8 @@
         </div>
         <div id="prices"></div>
         <label><input id="split" type="checkbox">Разрешить места врозь</label>
-        <details><summary>Оповещения и открытие схемы</summary>
-          <label><input id="notify" type="checkbox">Уведомления на рабочем столе</label>
-          <label><input id="auto" type="checkbox">Открывать схему сразу при совпадении</label>
-        </details>
+        <label><input id="auto" type="checkbox">Сразу открывать схему, когда найдены места</label>
+        <label><input id="notify" type="checkbox">Уведомления на рабочем столе</label>
         <details><summary>Быстрое оформление</summary>
           <label><input id="fill" type="checkbox">Подготовить данные зрителей</label>
           <div id="people" hidden><small>До перезагрузки вкладки. Для передачи в «Афишу» нажмите «Заполнить данные зрителей» в подсказке виджета.</small></div>
@@ -364,7 +362,9 @@
   for (let i = 1; i <= 10; i++) count.add(new Option(String(i), String(i)));
   count.value = saved.count || '2';
   price.value = saved.price || '';
-  for (const box of [split, field('notify'), field('auto')]) box.checked = saved[box.id] === true;
+  split.checked = saved.split === true;
+  field('notify').checked = saved.notify === true;
+  field('auto').checked = saved.auto !== false;
   labelCount();
   updateShows(saved.show, saved.date);
 
@@ -574,21 +574,39 @@
     field('skip').disabled = false;
   }
 
+  function widgetUrl(id, key, siteOrigin) {
+    if (!/^\d+$/.test(id) || !/^[a-z0-9-]{8,100}$/i.test(key || '') ||
+        !['https://mxat.ru', 'https://www.mxat.ru'].includes(siteOrigin)) return null;
+    const host = encodeURIComponent(siteOrigin + '/afisha/');
+    return 'https://www.afisha.ru/w/session/' + id + '/' + key + '/' + host + '?embedType=modal';
+  }
+
   function openWidget(offer) {
     const { event, group } = offer;
     const current = readSchedule(document).get(event.id);
-    const button = current?.stamp === event.stamp ? current.button : null;
-    setRunning(false);
-    if (!button?.isConnected) {
-      sessionStorage.setItem('mxat.reopen', JSON.stringify({ id: event.id, key: offer.key, stamp: event.stamp }));
-      location.assign('/afisha/');
-      return;
+    // Never click the waitlist button, a different date, or a stale card.
+    const button = current?.stamp === event.stamp && current.selling &&
+      current.button?.isConnected && !current.button.disabled ? current.button : null;
+    const id = converted.get(event.id) || event.id;
+    const target = widgetUrl(id, appKey, location.origin);
+    if (!button && !target) {
+      status('Нет доступной ссылки на схему. Поиск продолжен.');
+      return false;
     }
-    opened = { id: converted.get(event.id) || event.id, text: describe(event, group),
-      canFill: field('fill').checked, count: count.value };
-    hint(describe(event, group) + '\nВыберите указанные места в виджете.');
+    const summary = describe(event, group);
+    setRunning(false);
+    if (!button) {
+      // The schedule can change between loads. Use the same official session URL
+      // as the widget, not a reload of the old listing or a checkout request.
+      location.assign(target);
+      return true;
+    }
+    opened = { id, text: summary, canFill: field('fill').checked, count: count.value };
+    hint(summary + '\nВыберите указанные места в виджете.');
+    status('Схема открывается. Бронь и оплата выполняются вручную.');
     minimize(true);
     button.click();
+    return true;
   }
 
   async function review() {
@@ -681,7 +699,7 @@
       status('Проверено ' + progress + ' из ' + ready.length + ' · ' + clock() +
         '\n' + event.name + ' · ' + event.label +
         '\nВ бюджете мест: ' + result.free + ' · Предложений: ' + offers.size);
-      delay = Math.min(ready.length === 1 ? 12000 : 3500, Math.max(500, nextSale - Date.now()));
+      delay = Math.min(ready.length === 1 ? 6000 : 3500, Math.max(500, nextSale - Date.now()));
     } catch (error) {
       if (token !== revision) return;
       status(error.message + (pauseUntil > Date.now() ? ' Проверки приостановлены.' : ' Повторю через 20 секунд.'));
@@ -725,26 +743,8 @@
     }
   }, true);
 
-  const reopen = sessionStorage.getItem('mxat.reopen');
-  sessionStorage.removeItem('mxat.reopen');
-  if (reopen) {
-    setRunning(false);
-    const previous = JSON.parse(reopen);
-    const event = schedule.get(previous.id);
-    if (event?.stamp === previous.stamp && event.button) {
-      const token = revision;
-      check(event, token).then(result => {
-        if (token !== revision) return;
-        const group = result.groups.find(group => signature(group) === previous.key);
-        if (group) openWidget({ event, group, key: previous.key });
-        else status('Места изменились. Запустите поиск снова.');
-      }).catch(error => status(error.message));
-    }
-    else status('Сеанс изменился. Обновите поиск.');
-  } else {
-    setRunning(saved.running === true);
-    if (!running && (!schedule.size || location.search)) {
-      refresh(revision).then(() => { if (!running) setRunning(false); }).catch(error => status(error.message));
-    }
+  setRunning(saved.running === true);
+  if (!running && (!schedule.size || location.search)) {
+    refresh(revision).then(() => { if (!running) setRunning(false); }).catch(error => status(error.message));
   }
 })();
