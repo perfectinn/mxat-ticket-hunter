@@ -1,8 +1,15 @@
 // ==UserScript==
 // @name         Ловец билетов · МХТ имени Чехова
 // @namespace    perfectinn.mxat
-// @version      1.1.0
-// @description  Находит места в афише МХТ и сразу открывает схему. Выбор мест и покупка вручную.
+// @version      1.2.0
+// @description  Находит места МХТ и добавляет выбранную группу в корзину «Афиши». Оплата вручную.
+// @homepageURL  https://github.com/perfectinn/mxat-ticket-hunter
+// @downloadURL  https://raw.githubusercontent.com/perfectinn/mxat-ticket-hunter/main/mxat-ticket-hunter.user.js
+// @updateURL    https://raw.githubusercontent.com/perfectinn/mxat-ticket-hunter/main/mxat-ticket-hunter.user.js
+// @grant        unsafeWindow
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_deleteValue
 // @author       perfectinn
 // @match        https://mxat.ru/afisha/*
 // @match        https://www.mxat.ru/afisha/*
@@ -16,10 +23,146 @@
 
 (() => {
   'use strict';
-  // Подсказка работает только внутри виджета, открытого со страницы МХТ.
+  function getTickets(hall, selection) {
+    const state = hall.state;
+    const { group, stamp, id } = selection;
+    if (String(state.session?.id) !== id || state.session.time?.slice(0, 16) !== stamp) {
+      throw new Error('Дата или сеанс изменились.');
+    }
+    if (!group.length || group.length > 10 || group.length > state.maxTicketsCount ||
+        new Set(group.map(seat => seat.id)).size !== group.length) {
+      throw new Error('Проверьте количество билетов.');
+    }
+    const tickets = [];
+    for (const wanted of group) {
+      const level = state.levels.find(item => item.name === wanted.level &&
+        String(item.id) === wanted.levelId);
+      const row = level?.rows?.find(item => String(item.number) === wanted.row);
+      const seat = row?.seats?.find(item => String(item.id) === wanted.id &&
+        String(item.number) === wanted.number);
+      if (!seat?.isAvailable || (seat.seatStatus && seat.seatStatus !== 'available') ||
+          seat.group || level.isGeneralAdmission) {
+        throw new Error('Место недоступно или требует ручного выбора.');
+      }
+      const variants = hall.getSeatTicketVariants({
+        levelId: level.id, row: row.number, seatTypeId: seat.seatTypeId, seatId: seat.id,
+      });
+      const type = Object.values(variants.ticketTypes).find(item => item.isDefault);
+      const ticket = type?.tickets?.[0];
+      if (!ticket || type.selected || type.tickets.length !== 1 || String(ticket.seatId) !== wanted.id ||
+          Number(ticket.price) + Number(ticket.ticketTypeFee || 0) !== wanted.price ||
+          type.isOnePlusOneQuirk || type.additionalGoodsPrice) {
+        throw new Error('Изменилась цена или требуется выбор тарифа.');
+      }
+      if (ticket.maxAllowedTicketsCount != null &&
+          tickets.filter(item => item.ticketTypeId === ticket.ticketTypeId).length >= ticket.maxAllowedTicketsCount) {
+        throw new Error('Превышен лимит билетов по тарифу.');
+      }
+      tickets.push(ticket);
+    }
+    return tickets;
+  }
+
+  async function reserve(service, selection) {
+    const cart = service.cartModule;
+    if (!cart.state.id || String(cart.state.sessionId) !== selection.id || cart.pending ||
+        cart.state.tickets?.length || Number(cart.state.totalPrice) > 0) {
+      throw new Error('Корзина занята или относится к другому сеансу.');
+    }
+    const tickets = getTickets(service.hallModule, selection);
+    // Виджет отправляет весь состав корзины одним запросом. Повтор при сбое
+    // опасен для уже добавленных мест, поэтому проверяем ответ один раз.
+    await cart.addTickets(tickets);
+    const actual = cart.state.tickets || [];
+    const exact = actual.length === tickets.length && tickets.every(expected =>
+      actual.some(item => !item.pending && String(item.seatId) === String(expected.seatId) &&
+        String(item.levelId) === String(expected.levelId) &&
+        String(item.ticketTypeId) === String(expected.ticketTypeId) &&
+        Number(item.price) === Number(expected.price)));
+    if (!exact || String(cart.state.sessionId) !== selection.id) {
+      throw new Error('Состав корзины не подтверждён.');
+    }
+    return actual.length;
+  }
+
+  function storeSelection(offer, id, automatic) {
+    const token = crypto.randomUUID();
+    GM_setValue('mxat.selection.' + token, {
+      id, group: offer.group, stamp: offer.event.stamp, automatic,
+      summary: describe(offer.event, offer.group),
+      expires: Date.now() + 90000,
+    });
+    setTimeout(() => GM_deleteValue('mxat.selection.' + token), 91000);
+    return token;
+  }
+
+  function mountBooking(helper, token, session) {
+    if (!token || !/^[a-f0-9-]{36}$/.test(token)) return;
+    const key = 'mxat.selection.' + token;
+    const selection = GM_getValue(key);
+    if (!selection || selection.id !== session) return;
+    GM_deleteValue(key);
+    if (selection.expires < Date.now()) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Забронировать выбранные места';
+    button.style.cssText = 'background:#78213e;color:white;border:0;border-radius:8px;padding:9px;margin:6px 0;cursor:pointer';
+    const message = document.createElement('div');
+    message.setAttribute('role', 'status');
+    if (window === window.top) {
+      const summary = document.createElement('div');
+      summary.style.whiteSpace = 'pre-line';
+      summary.textContent = selection.summary;
+      helper.append(summary);
+    }
+    helper.append(button, message);
+    helper.open = true;
+    let attempted = false;
+    async function book() {
+      if (attempted) return;
+      attempted = true;
+      button.hidden = true;
+      message.textContent = 'Сверяю места и цену…';
+      try {
+        for (let attempt = 0; attempt < 100; attempt++) {
+          const view = unsafeWindow.document.querySelector('.viewSession');
+          const service = view?.__vue__?.sessionService;
+          if (service?.hallModule?.state?.levels?.length && service.cartModule?.state?.id &&
+              !service.cartModule.pending) {
+            if (selection.expires < Date.now()) throw new Error('Предложение устарело.');
+            const n = await reserve(service, selection);
+            message.textContent = 'В корзине билетов: ' + n + '. Проверьте заказ и завершите оформление.';
+            return;
+          }
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        throw new Error('Схема ещё не готова.');
+      } catch (error) {
+        message.textContent = (error?.message || 'Виджет не подтвердил добавление.') +
+          ' Проверьте корзину и продолжите вручную.';
+      }
+    }
+    button.onclick = event => { if (event.isTrusted) book(); };
+    if (selection.automatic) book();
+  }
+
+  // При прямом открытии схемы передаём одноразовую ссылку на выбранные места.
+  if (window === window.top && location.origin === 'https://www.afisha.ru') {
+    const session = location.pathname.match(/^\/w\/session\/(\d+)\//)?.[1];
+    const token = new URLSearchParams(location.hash.slice(1)).get('mxat');
+    if (!session || !token) return;
+    const helper = document.createElement('details');
+    helper.style.cssText = 'position:fixed;bottom:80px;left:12px;z-index:2147483647;background:#fffaf3;color:#572139;border-radius:12px;padding:12px;max-width:290px;font:14px system-ui';
+    helper.innerHTML = '<summary>Места от ловца</summary>';
+    mountBooking(helper, token, session);
+    if (helper.querySelector('button')) document.body.append(helper);
+    return;
+  }
   if (window !== window.top) {
-    if (location.origin !== 'https://www.afisha.ru' || !document.referrer) return;
-    const parentOrigin = new URL(document.referrer).origin;
+    if (location.origin !== 'https://www.afisha.ru') return;
+    const source = document.referrer || location.ancestorOrigins?.[0];
+    if (!source) return;
+    const parentOrigin = new URL(source).origin;
     if (!['https://mxat.ru', 'https://www.mxat.ru'].includes(parentOrigin)) return;
     const session = location.pathname.match(/^\/w\/session\/(\d+)\//)?.[1];
     if (!session) return;
@@ -53,6 +196,7 @@
           helper.append(fillButton);
         }
         document.body.append(helper);
+        mountBooking(helper, event.data.token, session);
       }
       if (event.data.type !== 'mxat:profiles' || !fillButton) return;
       const people = event.data.people;
@@ -162,7 +306,7 @@
           if (seat.isAvailable !== true || (seat.seatStatus && seat.seatStatus !== 'available') ||
               !price || price > limit || seat.id == null || seen.has(id)) continue;
           seen.add(id);
-          seats.push({ id, price, level: level.name, row: String(row.number), number: String(seat.number) });
+          seats.push({ id, price, levelId: String(level.id), level: level.name, row: String(row.number), number: String(seat.number) });
         }
         seats.sort((a, b) => Number(a.number) - Number(b.number));
         free.push(...seats);
@@ -241,6 +385,7 @@
         <div id="prices"></div>
         <label><input id="split" type="checkbox">Разрешить места врозь</label>
         <label><input id="auto" type="checkbox">Сразу открывать схему, когда найдены места</label>
+        <label><input id="reserve" type="checkbox">Автобронь на выбранный сеанс</label>
         <label><input id="notify" type="checkbox">Уведомления на рабочем столе</label>
         <details><summary>Быстрое оформление</summary>
           <label><input id="fill" type="checkbox">Подготовить данные зрителей</label>
@@ -309,7 +454,7 @@
       opened.source = event.source;
       event.source.postMessage({
         type: 'mxat:summary', session: opened.id, text: opened.text,
-        canFill: opened.canFill,
+        canFill: opened.canFill, token: opened.token,
       }, event.origin);
     }
     if (event.data.type === 'mxat:fill' && opened.source === event.source && opened.canFill &&
@@ -561,7 +706,11 @@
     if ((offers.size === 1 || show.value) && field('notify').checked && typeof GM_notification === 'function') {
       GM_notification({ title: 'Есть места · МХТ', text: describe(event, group), timeout: 10000 });
     }
-    if (field('auto').checked && offers.size === 1) openWidget(offers.get(id));
+    if (offers.size === 1 && field('reserve').checked && date.value === id && Number(price.value) > 0) {
+      openWidget(offers.get(id), true);
+    } else if (field('auto').checked && offers.size === 1) {
+      openWidget(offers.get(id));
+    }
   }
 
   function cancel() {
@@ -581,7 +730,7 @@
     return 'https://www.afisha.ru/w/session/' + id + '/' + key + '/' + host + '?embedType=modal';
   }
 
-  function openWidget(offer) {
+  function openWidget(offer, automatic = false) {
     const { event, group } = offer;
     const current = readSchedule(document).get(event.id);
     // Never click the waitlist button, a different date, or a stale card.
@@ -594,16 +743,17 @@
       return false;
     }
     const summary = describe(event, group);
+    const token = storeSelection(offer, id, automatic);
     setRunning(false);
     if (!button) {
       // The schedule can change between loads. Use the same official session URL
       // as the widget, not a reload of the old listing or a checkout request.
-      location.assign(target);
+      location.assign(target + '#mxat=' + token);
       return true;
     }
-    opened = { id, text: summary, canFill: field('fill').checked, count: count.value };
-    hint(summary + '\nВыберите указанные места в виджете.');
-    status('Схема открывается. Бронь и оплата выполняются вручную.');
+    opened = { id, token, text: summary, canFill: field('fill').checked, count: count.value };
+    hint(summary);
+    status('Проверьте результат в окне «Афиши».');
     minimize(true);
     button.click();
     return true;
@@ -712,6 +862,7 @@
   function setRunning(value) {
     cancel();
     running = value && price.validity.valid;
+    if (!running) field('reserve').checked = false;
     field('run').textContent = running ? 'Остановить' : 'Запустить';
     for (const map of [checked, offers, prices, skipped]) map.clear();
     render();
@@ -729,7 +880,18 @@
     scan(revision);
   }
 
+  field('reserve').onchange = () => {
+    if (!field('reserve').checked) return;
+    if (!date.value || !(Number(price.value) > 0)) {
+      field('reserve').checked = false;
+      hint('Для автоброни выберите конкретный сеанс и укажите лимит за билет.');
+      return;
+    }
+    hint('При совпадении выбранные места будут добавлены в пустую корзину.');
+    if (running) setRunning(true);
+  };
   for (const control of controls) control.onchange = () => {
+    if ([show, date, price, count, split].includes(control)) field('reserve').checked = false;
     if (control === show) updateDates('');
     labelCount();
     if (control === field('notify') || control === field('auto')) save();

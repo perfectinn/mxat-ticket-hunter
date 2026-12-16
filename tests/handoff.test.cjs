@@ -16,7 +16,7 @@ function run(current, options = {}) {
   const execute = new Function(
     'document', 'location', 'readSchedule', 'converted', 'appKey', 'count',
     'field', 'status', 'hint', 'setRunning', 'describe', 'minimize', 'offer',
-    'let opened;\n' + src.slice(start, end) + '\nreturn {result: openWidget(offer), opened};'
+    'let opened; const storeSelection = () => "test-token";\n' + src.slice(start, end) + '\nreturn {result: openWidget(offer), opened};'
   );
   const { result, opened } = execute(
     {}, {origin:'https://mxat.ru', assign:url=>calls.push(['assign',url])},
@@ -27,10 +27,11 @@ function run(current, options = {}) {
     () => 'Ряд 4, место 5', value=>calls.push(['min',value]), selected);
   return {calls,result,opened};
 }
-test('current sale opens only the seating chart and stops polling', () => {
+test('current sale hands selection to widget and stops polling', () => {
   const r = run({...session, selling:true, button:{isConnected:true, disabled:false}});
   assert.equal(r.result, true);
   assert.equal(r.opened.id, session.id);
+  assert.equal(r.opened.token, 'test-token');
   assert.deepEqual(r.calls.filter(x=>['open','assign','running','min'].includes(x[0])),
     [['running',false],['min',true],['open']]);
 });
@@ -45,6 +46,7 @@ for (const [label, current] of [
     assert.deepEqual(r.calls.map(x=>x[0]), ['running','assign']);
     const url = new URL(r.calls[1][1]);
     assert.equal(url.origin,'https://www.afisha.ru');
+    assert.equal(url.hash, '#mxat=test-token');
     assert.match(url.pathname, /^\/w\/session\/137620756\/example-widget-key\//);
     assert.equal(url.searchParams.get('embedType'),'modal');
     assert.equal(r.opened, undefined);
