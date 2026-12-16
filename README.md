@@ -4,6 +4,8 @@ Userscript для Tampermonkey и Violentmonkey. Загружает спекта
 
 [![Скачать скрипт](https://img.shields.io/badge/Скачать_скрипт-Установить-79213e?style=for-the-badge)](https://raw.githubusercontent.com/perfectinn/mxat-ticket-hunter/main/mxat-ticket-hunter.user.js)
 
+Смотрите также [Ловец билетов на «Щелкунчика» в Большом театре](https://github.com/perfectinn/nutcracker-ticket-hunter).
+
 ![Панель с предложением двух мест](docs/panel.png)
 
 ## Установка
